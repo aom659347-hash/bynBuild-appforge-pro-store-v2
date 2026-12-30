@@ -1,0 +1,341 @@
+name: Build AppForge Pro Android
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
+
+      - name: Generate Android platform files
+        run: |
+          flutter create --platforms=android --org com.appforge --project-name appforge_builder .
+          rm -rf test
+
+      - name: Inject Native Notification Channel & OAuth Deep Link into MainActivity.kt
+        run: |
+          python3 - << 'PYEOF'
+          import os
+          kt_path = "android/app/src/main/kotlin/com/appforge/appforge_builder/MainActivity.kt"
+          os.makedirs(os.path.dirname(kt_path), exist_ok=True)
+          kt_code = '''package com.appforge.appforge_builder
+
+          import android.Manifest
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.os.Build
+          import androidx.core.app.ActivityCompat
+          import androidx.core.content.ContextCompat
+          import io.flutter.embedding.android.FlutterActivity
+          import io.flutter.embedding.engine.FlutterEngine
+          import io.flutter.plugin.common.MethodChannel
+
+          class MainActivity : FlutterActivity() {
+              private val channelName = "appforge/notify"
+              private val oauthChannelName = "appforge/oauth"
+              private val notifChannelId = "appforge_builds_v2"
+              private var oauthChannel: MethodChannel? = null
+              private var pendingAuthUri: String? = null
+
+              override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+                  super.configureFlutterEngine(flutterEngine)
+                  createNotificationChannel()
+
+                  val initialData = intent?.data?.toString()
+                  if (initialData != null && initialData.startsWith("appforge://auth")) {
+                      pendingAuthUri = initialData
+                  }
+
+                  oauthChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, oauthChannelName)
+                  oauthChannel?.setMethodCallHandler { call, result ->
+                      when (call.method) {
+                          "getInitialAuthUri" -> {
+                              val uri = pendingAuthUri
+                              pendingAuthUri = null
+                              result.success(uri)
+                          }
+                          else -> result.notImplemented()
+                      }
+                  }
+
+                  MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName)
+                      .setMethodCallHandler { call, result ->
+                          when (call.method) {
+                              "requestPermission" -> {
+                                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                      val granted = ContextCompat.checkSelfPermission(
+                                          this, Manifest.permission.POST_NOTIFICATIONS
+                                      ) == PackageManager.PERMISSION_GRANTED
+                                      if (!granted) {
+                                          ActivityCompat.requestPermissions(
+                                              this,
+                                              arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                                              1001
+                                          )
+                                      }
+                                  }
+                                  result.success(true)
+                              }
+                              "showNotification" -> {
+                                  val title = call.argument<String>("title") ?: "AppForge Pro"
+                                  val body = call.argument<String>("body") ?: ""
+                                  val id = call.argument<Int>("id") ?: 101
+                                  val ok = showBuildNotification(title, body, id)
+                                  result.success(ok)
+                              }
+                              else -> result.notImplemented()
+                          }
+                      }
+              }
+
+              override fun onNewIntent(intent: Intent) {
+                  super.onNewIntent(intent)
+                  setIntent(intent)
+                  val dataStr = intent.data?.toString()
+                  if (dataStr != null && dataStr.startsWith("appforge://auth")) {
+                      pendingAuthUri = dataStr
+                      oauthChannel?.invokeMethod("onOAuthCallback", dataStr)
+                  }
+              }
+
+              private fun createNotificationChannel() {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                      val ch = NotificationChannel(
+                          notifChannelId,
+                          "إشعارات اكتمال البناء",
+                          NotificationManager.IMPORTANCE_HIGH
+                      ).apply {
+                          description = "تنبيهات فورية عند نجاح أو فشل بناء التطبيق"
+                          enableVibration(true)
+                          enableLights(true)
+                          setShowBadge(true)
+                      }
+                      nm.createNotificationChannel(ch)
+                  }
+              }
+
+              private fun showBuildNotification(title: String, body: String, id: Int): Boolean {
+                  return try {
+                      createNotificationChannel()
+                      val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                      val launchIntent = packageManager.getLaunchIntentForPackage(packageName)?.apply {
+                          flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                      }
+                      val pendingFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                          PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                      } else {
+                          PendingIntent.FLAG_UPDATE_CURRENT
+                      }
+                      val pendingIntent = if (launchIntent != null) {
+                          PendingIntent.getActivity(this, id, launchIntent, pendingFlags)
+                      } else null
+
+                      val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                          Notification.Builder(this, notifChannelId)
+                      } else {
+                          @Suppress("DEPRECATION")
+                          Notification.Builder(this)
+                      }
+                      builder.setContentTitle(title)
+                          .setContentText(body)
+                          .setStyle(Notification.BigTextStyle().bigText(body))
+                          .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                          .setAutoCancel(true)
+                      if (pendingIntent != null) {
+                          builder.setContentIntent(pendingIntent)
+                      }
+                      if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+                          @Suppress("DEPRECATION")
+                          builder.setPriority(Notification.PRIORITY_HIGH)
+                          @Suppress("DEPRECATION")
+                          builder.setDefaults(Notification.DEFAULT_ALL)
+                      }
+                      nm.notify(id, builder.build())
+                      true
+                  } catch (e: Exception) {
+                      false
+                  }
+              }
+          }
+          '''
+          lines = [line[10:] if line.startswith("          ") else line for line in kt_code.splitlines()]
+          with open(kt_path, "w", encoding="utf-8") as f:
+              f.write("\n".join(lines) + "\n")
+          PYEOF
+
+      - name: Inject Android Manifest permissions, App Name & appforge://auth Deep Link
+        run: |
+          python3 - << 'PYEOF'
+          import re
+          manifest_path = "android/app/src/main/AndroidManifest.xml"
+          txt = open(manifest_path, "r", encoding="utf-8").read()
+
+          perms = [
+              '<uses-permission android:name="android.permission.INTERNET"/>',
+              '<uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>',
+              '<uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>',
+          ]
+          for p in perms:
+              if p not in txt:
+                  txt = txt.replace("<application", f"    {p}\n    <application", 1)
+
+          txt = re.sub(r'android:label="[^"]*"', 'android:label="AppForge Pro"', txt, count=1)
+          if 'android:allowBackup=' in txt:
+              txt = re.sub(r'android:allowBackup="[^"]*"', 'android:allowBackup="false"', txt, count=1)
+          else:
+              txt = txt.replace("<application", '<application android:allowBackup="false"', 1)
+
+          deep_link_filter = '''            <intent-filter>
+                  <action android:name="android.intent.action.VIEW" />
+                  <category android:name="android.intent.category.DEFAULT" />
+                  <category android:name="android.intent.category.BROWSABLE" />
+                  <data android:scheme="appforge" android:host="auth" />
+              </intent-filter>
+          '''
+          if 'android:scheme="appforge"' not in txt:
+              txt = txt.replace("</activity>", f"{deep_link_filter}        </activity>", 1)
+
+          q = '    <queries>\n        <intent>\n            <action android:name="android.intent.action.VIEW" />\n            <data android:scheme="https" />\n        </intent>\n    </queries>'
+          if "<queries>" not in txt:
+              txt = txt.replace("</manifest>", f"{q}\n</manifest>")
+          elif 'android:scheme="https"' not in txt:
+              txt = txt.replace(
+                  "<queries>",
+                  '<queries>\n        <intent>\n            <action android:name="android.intent.action.VIEW" />\n            <data android:scheme="https" />\n        </intent>',
+                  1,
+              )
+
+          open(manifest_path, "w", encoding="utf-8").write(txt)
+          PYEOF
+
+      - name: Copy custom launcher icons
+        run: |
+          if [ -d "android_res" ]; then
+            cp -rf android_res/* android/app/src/main/res/
+          fi
+
+      - name: Configure SDK 36 and Release Signing
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+        run: |
+          python3 - << 'PYEOF'
+          import os, re, base64
+
+          gpath = "android/app/build.gradle.kts" if os.path.exists("android/app/build.gradle.kts") else "android/app/build.gradle"
+          g = open(gpath, "r", encoding="utf-8").read()
+
+          g = re.sub(r'compileSdk\s*=\s*flutter\.compileSdkVersion', 'compileSdk = 36', g)
+          g = re.sub(r'compileSdk\s+flutter\.compileSdkVersion', 'compileSdk 36', g)
+          g = re.sub(r'targetSdk\s*=\s*flutter\.targetSdkVersion', 'targetSdk = 36', g)
+          g = re.sub(r'targetSdk\s+flutter\.targetSdkVersion', 'targetSdk 36', g)
+          g = re.sub(r'minSdk\s*=\s*flutter\.minSdkVersion', 'minSdk = 24', g)
+          g = re.sub(r'minSdk\s+flutter\.minSdkVersion', 'minSdk 24', g)
+
+          ks_b64 = os.environ.get("KEYSTORE_BASE64", "").strip()
+          if ks_b64:
+              with open("android/app/upload-keystore.jks", "wb") as kf:
+                  kf.write(base64.b64decode(ks_b64))
+              with open("android/key.properties", "w", encoding="utf-8") as pf:
+                  pf.write(f"storePassword={os.environ.get('STORE_PASSWORD', '')}\n")
+                  pf.write(f"keyPassword={os.environ.get('KEY_PASSWORD', '')}\n")
+                  pf.write(f"keyAlias={os.environ.get('KEY_ALIAS', '')}\n")
+                  pf.write("storeFile=upload-keystore.jks\n")
+              if gpath.endswith(".kts") and 'create("release")' not in g:
+                  imp_header = "import java.util.Properties\nimport java.io.FileInputStream\n"
+                  if "java.util.Properties" not in g:
+                      g = imp_header + g
+                  signing_kts = '''    signingConfigs {
+                  create("release") {
+                      val kp = Properties()
+                      kp.load(FileInputStream(rootProject.file("key.properties")))
+                      keyAlias = kp.getProperty("keyAlias")
+                      keyPassword = kp.getProperty("keyPassword")
+                      storeFile = file(kp.getProperty("storeFile"))
+                      storePassword = kp.getProperty("storePassword")
+                  }
+              }
+              buildTypes {'''
+                  g = g.replace("    buildTypes {", signing_kts, 1)
+                  g = g.replace('signingConfig = signingConfigs.getByName("debug")', 'signingConfig = signingConfigs.getByName("release")', 1)
+
+          open(gpath, "w", encoding="utf-8").write(g)
+
+          root_kts = "android/build.gradle.kts"
+          root_groovy = "android/build.gradle"
+          if os.path.exists(root_kts):
+              rk = open(root_kts, "r", encoding="utf-8").read()
+              snippet = '\nsubprojects {\n    plugins.withId("com.android.library") {\n        extensions.configure<com.android.build.gradle.LibraryExtension> {\n            compileSdk = 36\n        }\n    }\n}\n'
+              if "com.android.build.gradle.LibraryExtension" not in rk:
+                  open(root_kts, "w", encoding="utf-8").write(rk + snippet)
+          elif os.path.exists(root_groovy):
+              rg = open(root_groovy, "r", encoding="utf-8").read()
+              snippet = '\nsubprojects {\n    plugins.withId("com.android.library") {\n        android {\n            compileSdk 36\n        }\n    }\n}\n'
+              if 'plugins.withId("com.android.library")' not in rg:
+                  open(root_groovy, "w", encoding="utf-8").write(rg + snippet)
+          PYEOF
+
+      - name: Get dependencies
+        run: flutter pub get
+
+      - name: Build Release APK
+        env:
+          GH_CLIENT_ID: ${{ secrets.GH_CLIENT_ID }}
+          GH_CLIENT_SECRET: ${{ secrets.GH_CLIENT_SECRET }}
+        run: |
+          flutter build apk --release \
+            --obfuscate --split-debug-info=build/app/symbols \
+            --dart-define=GH_CLIENT_ID="$GH_CLIENT_ID" \
+            --dart-define=GH_CLIENT_SECRET="$GH_CLIENT_SECRET"
+
+      - name: Build Release AAB
+        env:
+          GH_CLIENT_ID: ${{ secrets.GH_CLIENT_ID }}
+          GH_CLIENT_SECRET: ${{ secrets.GH_CLIENT_SECRET }}
+        run: |
+          flutter build appbundle --release \
+            --obfuscate --split-debug-info=build/app/symbols \
+            --dart-define=GH_CLIENT_ID="$GH_CLIENT_ID" \
+            --dart-define=GH_CLIENT_SECRET="$GH_CLIENT_SECRET"
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: appforge-pro-apk
+          path: build/app/outputs/flutter-apk/app-release.apk
+          retention-days: 14
+
+      - name: Upload AAB Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: appforge-pro-aab
+          path: build/app/outputs/bundle/release/app-release.aab
+          retention-days: 14
